@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.0.7
+
+- Reconnect a TCP connection after no complete, parseable frame for the greater of 60 seconds or three configured publish intervals.
+- Bound TCP connection and shutdown waits, discard oversized unframed input, and retry after ten seconds.
+- Clear disconnected-stream reacquisition candidates and clear the last transport error on recovery.
+- Include the previously deployed median and sustained-level reacquisition filter, without changing the integration settings or entity IDs.
+- Add isolated TCP and filter regression tests.
+
 ## v0.0.5
 
 - Reject outlier interval averages before they enter the moving-average filter window.

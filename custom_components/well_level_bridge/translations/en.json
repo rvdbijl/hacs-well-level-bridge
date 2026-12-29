@@ -20,7 +20,7 @@
           "connect_on_start": "Disable this while Node-RED is still using the TCP bridge. The bridge accepts only one TCP client.",
           "update_interval": "Rate limit for filtered sensor updates. The existing Node-RED flow uses 5 seconds.",
           "window_size": "Moving average window. The existing Node-RED flow uses 200 samples.",
-          "derivative_threshold": "Filtered values are rejected when the delta from the last accepted filtered value is larger than this many feet."
+          "derivative_threshold": "An interval median outside this many feet from the last accepted level is initially rejected. Three consistent in-range intervals automatically confirm a new level."
         }
       }
     },

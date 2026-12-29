@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
@@ -30,11 +29,21 @@ from .const import (
     DEFAULT_UPDATE_INTERVAL,
     DEFAULT_WINDOW_SIZE,
 )
+from .filtering import WellLevelFilter, interval_median
 
 _LOGGER = logging.getLogger(__name__)
 _VALUE_BEFORE_FT = re.compile(r"([-+]?(?:\d+(?:\.\d*)?|\.\d+))\s*ft\b", re.IGNORECASE)
 
 FrameCallback = Callable[[], None]
+
+# A quiet but established TCP socket can survive a converter power cycle.
+# Allow several normal reporting intervals before reconnecting.
+MIN_FRAME_IDLE_TIMEOUT = 60.0
+FRAME_IDLE_INTERVALS = 3.0
+CONNECT_TIMEOUT = 10.0
+CLOSE_TIMEOUT = 5.0
+RETRY_DELAY = 10.0
+MAX_FRAME_BUFFER = 64 * 1024
 
 
 @dataclass(frozen=True)
@@ -70,10 +79,15 @@ class WellLevelBridge:
         self.last_reject_reason: str | None = None
         self.connected = False
 
-        self._values: deque[float] = deque(maxlen=max(1, config.window_size))
+        self._filter = WellLevelFilter(
+            window_size=config.window_size,
+            min_value=config.min_value,
+            max_value=config.max_value,
+            derivative_threshold=config.derivative_threshold,
+        )
         self._interval_values: list[float] = []
-        self._last_accepted_interval_average: float | None = None
         self._last_raw_emit = 0.0
+        self._last_listener_emit = 0.0
         self._listeners: set[FrameCallback] = set()
         self._stop_event = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
@@ -101,10 +115,6 @@ class WellLevelBridge:
             self._connect_unsub = None
 
         self._stop_event.set()
-        if self._writer is not None:
-            self._writer.close()
-            await self._writer.wait_closed()
-            self._writer = None
         if self._task is not None:
             self._task.cancel()
             try:
@@ -112,6 +122,9 @@ class WellLevelBridge:
             except asyncio.CancelledError:
                 pass
             self._task = None
+        if self._writer is not None:
+            await self._close_writer(self._writer)
+            self._writer = None
 
         self.connected = False
         self._notify_listeners()
@@ -131,7 +144,7 @@ class WellLevelBridge:
     def sample_count(self) -> int:
         """Return the current moving-average sample count."""
 
-        return len(self._values)
+        return self._filter.sample_count
 
     @property
     def common_attributes(self) -> dict[str, Any]:
@@ -164,37 +177,85 @@ class WellLevelBridge:
                 )
 
             try:
-                await asyncio.wait_for(self._stop_event.wait(), timeout=10)
+                await asyncio.wait_for(self._stop_event.wait(), timeout=RETRY_DELAY)
             except TimeoutError:
                 pass
 
-    async def _read_forever(self) -> None:
-        """Connect and process framed stream data."""
+    async def _close_writer(self, writer: asyncio.StreamWriter) -> None:
+        """Bound transport shutdown even if the remote converter vanished."""
+        writer.close()
+        try:
+            await asyncio.wait_for(writer.wait_closed(), timeout=CLOSE_TIMEOUT)
+        except (TimeoutError, OSError):
+            writer.transport.abort()
+        except asyncio.CancelledError:
+            writer.transport.abort()
+            raise
 
-        reader, writer = await asyncio.open_connection(self.config.host, self.config.port)
+    async def _read_forever(self) -> None:
+        """Connect and process framed stream data; reconnect on inactivity."""
+        try:
+            reader, writer = await asyncio.wait_for(
+                asyncio.open_connection(self.config.host, self.config.port),
+                timeout=CONNECT_TIMEOUT,
+            )
+        except TimeoutError as err:
+            raise ConnectionError("TCP connection timed out") from err
         self._writer = writer
+        self._interval_values.clear()
+        self._filter.clear_pending_reacquisition()
         self.connected = True
-        self.last_error = None
         self._notify_listeners()
         buffer = ""
+        idle_timeout = max(
+            MIN_FRAME_IDLE_TIMEOUT,
+            FRAME_IDLE_INTERVALS * self.config.update_interval,
+        )
+        deadline = self.hass.loop.time() + idle_timeout
+
+        def inactivity_error() -> ConnectionError:
+            return ConnectionError(
+                f"No valid well-level frame for {idle_timeout:g} seconds"
+            )
 
         try:
             while not self._stop_event.is_set():
-                data = await reader.read(1024)
+                remaining = deadline - self.hass.loop.time()
+                if remaining <= 0:
+                    raise inactivity_error()
+                try:
+                    data = await asyncio.wait_for(
+                        reader.read(1024), timeout=remaining
+                    )
+                except TimeoutError as err:
+                    raise inactivity_error() from err
                 if not data:
                     raise ConnectionError("connection closed")
 
                 buffer += data.decode("utf-8", errors="ignore")
                 while self.config.delimiter in buffer:
                     frame, buffer = buffer.split(self.config.delimiter, 1)
+                    # Count well-formed measurements, not arbitrary TCP bytes or
+                    # partial frames. Range/derivative rejection is filtering,
+                    # not a transport failure.
+                    if self._parse_frame(frame) is not None:
+                        deadline = self.hass.loop.time() + idle_timeout
+                        if self.last_error is not None:
+                            self.last_error = None
+                            self._process_frame(frame)
+                            self._notify_listeners()
+                            continue
                     self._process_frame(frame)
+                if len(buffer) > MAX_FRAME_BUFFER:
+                    raise ConnectionError("Unframed serial data exceeded buffer limit")
         finally:
             self.connected = False
-            writer.close()
-            await writer.wait_closed()
-            if self._writer is writer:
-                self._writer = None
-            self._notify_listeners()
+            try:
+                await self._close_writer(writer)
+            finally:
+                if self._writer is writer:
+                    self._writer = None
+                self._notify_listeners()
 
     @callback
     def _process_frame(self, frame: str) -> None:
@@ -204,7 +265,7 @@ class WellLevelBridge:
         parsed_value = self._parse_frame(frame)
         if parsed_value is None:
             self.last_reject_reason = "unparsable_frame"
-            self._notify_listeners()
+            self._notify_listeners(force=False)
             return
 
         raw_value = -parsed_value if self.config.invert_sign else parsed_value
@@ -216,35 +277,28 @@ class WellLevelBridge:
         )
         if not should_emit:
             self.last_reject_reason = None
-            self._notify_listeners()
             return
 
         now = dt_util.utcnow()
-        interval_average = round(
-            sum(self._interval_values) / len(self._interval_values), 2
-        )
+        interval_value = interval_median(self._interval_values)
         self._interval_values.clear()
         self._last_raw_emit = loop_now
-        self.raw_value = interval_average
+        self.raw_value = interval_value
         self.last_raw_update = now
-        if not self.config.min_value <= interval_average <= self.config.max_value:
-            self.last_reject_reason = "outside_accepted_range"
+        result = self._filter.process(interval_value)
+        self.last_reject_reason = result.reject_reason
+        if not result.accepted:
             self._notify_listeners()
             return
 
-        if self._last_accepted_interval_average is not None:
-            delta = abs(interval_average - self._last_accepted_interval_average)
-            if delta > self.config.derivative_threshold:
-                self.last_reject_reason = "delta_too_high"
-                self._notify_listeners()
-                return
-
-        self._last_accepted_interval_average = interval_average
-        self._values.append(interval_average)
-        moving_average = round(sum(self._values) / len(self._values), 2)
-        self.filtered_value = moving_average
+        self.filtered_value = result.filtered_value
         self.last_filtered_update = now
-        self.last_reject_reason = None
+        if result.reacquired:
+            _LOGGER.info(
+                "Well Level Bridge confirmed a sustained level change at %s ft",
+                result.filtered_value,
+            )
+
         self._notify_listeners()
 
     def _parse_frame(self, frame: str) -> float | None:
@@ -259,8 +313,15 @@ class WellLevelBridge:
         return None
 
     @callback
-    def _notify_listeners(self) -> None:
+    def _notify_listeners(self, *, force: bool = True) -> None:
         """Notify registered HA entities."""
 
+        loop_now = self.hass.loop.time()
+        if not force and self._last_listener_emit != 0.0:
+            elapsed = loop_now - self._last_listener_emit
+            if elapsed < self.config.update_interval:
+                return
+
+        self._last_listener_emit = loop_now
         for listener in list(self._listeners):
             listener()

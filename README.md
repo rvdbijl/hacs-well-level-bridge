@@ -23,11 +23,11 @@ Both sensors use:
 - state class: `measurement`
 - unit: `ft`
 
-The filtered sensor is the production-quality value. The raw sensor shows the interval-averaged, sign-adjusted value before range and delta filtering.
+The filtered sensor is the production-quality value. The raw sensor shows the interval-median, sign-adjusted value before range and delta filtering.
 
 ## Filtering Behavior
 
-The default settings mirror the existing Node-RED flow:
+The default settings are based on the original Node-RED flow:
 
 | Setting | Default |
 | --- | --- |
@@ -39,9 +39,13 @@ The default settings mirror the existing Node-RED flow:
 | Moving average window | `200` samples |
 | Minimum accepted filtered value | `-250 ft` |
 | Maximum accepted filtered value | `-60 ft` |
-| Maximum filtered delta | `5 ft` |
+| Maximum accepted interval delta | `5 ft` |
 
-The parser reads the numeric value immediately before the `Ft` unit. All valid parsed samples collected during each update interval are averaged before the raw sensor updates. The filtered sensor only admits interval averages that pass the accepted range and delta checks. These settings are available in the initial setup flow and can be changed later from the integration's Options menu.
+The parser reads the numeric value immediately before the `Ft` unit. All valid parsed samples collected during each update interval are aggregated using a median before the raw sensor updates. The filtered sensor maintains a moving average of accepted interval medians. Values outside the accepted range are rejected; a single large jump is rejected initially, but three consistent in-range intervals confirm a sustained level change and reset the moving-average window. These settings are available in the initial setup flow and can be changed later from the integration's Options menu.
+
+## Connection Recovery
+
+A TCP socket can remain established even if the converter stops sending measurements. The bridge now reconnects when it receives no complete, parseable frame for the greater of 60 seconds or three configured update intervals. A partial or malformed frame does not reset that timer; valid out-of-range measurements still count as transport activity. Connect and close timeouts are 10 and 5 seconds respectively, and a failed connection is retried after 10 seconds. Diagnostic attributes expose the connection state and last error.
 
 ## Preserving Existing Well History
 
